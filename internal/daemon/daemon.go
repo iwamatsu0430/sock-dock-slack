@@ -139,6 +139,7 @@ func Start(o Options) (*Daemon, error) {
 	err = gw.Start(startCtx)
 	cancelStart()
 	if err != nil {
+		log.Error("could not start", "err", err)
 		return fail(err)
 	}
 

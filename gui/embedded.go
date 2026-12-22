@@ -34,11 +34,20 @@ type embedded struct {
 	version  string
 	onChange func()
 
+	// startDaemon and retryDelay are replaced in tests.
+	startDaemon func(daemon.Options) (*daemon.Daemon, error)
+	retryDelay  func(attempt int) time.Duration
+
+	// startMu lets one start run at a time: a second one would find the first
+	// one's lock and take it for another SockDock.
+	startMu sync.Mutex
+
 	mu      sync.Mutex
 	d       *daemon.Daemon
 	state   GatewayState
 	stopped bool // the user asked it to stop; do not restart
-	gen     int  // bumps on every start, so stale watchers do nothing
+	gen     int  // bumps on every start and stop, so stale watchers and retries do nothing
+	fails   int  // failed starts in a row
 	// stopping is closed when the last stopped daemon has fully shut down
 	// (and released its lock); Start waits for it.
 	stopping <-chan struct{}
@@ -48,10 +57,26 @@ type embedded struct {
 // own shutdown is capped at 30 seconds.
 const stopWait = 45 * time.Second
 
-const restartDelay = 15 * time.Second
+const (
+	restartDelay    = 15 * time.Second
+	maxRestartDelay = 2 * time.Minute
+)
+
+// restartBackoff is how long to wait before the next start after this many
+// failed starts in a row: 15 seconds, doubling up to 2 minutes.
+func restartBackoff(fails int) time.Duration {
+	d := restartDelay
+	for i := 0; i < fails && d < maxRestartDelay; i++ {
+		d *= 2
+	}
+	return min(d, maxRestartDelay)
+}
 
 func newEmbedded(dirs paths.Dirs, version string) *embedded {
-	return &embedded{dirs: dirs, version: version, state: GatewayState{State: GatewayStopped}}
+	return &embedded{
+		dirs: dirs, version: version, state: GatewayState{State: GatewayStopped},
+		startDaemon: daemon.Start, retryDelay: restartBackoff,
+	}
 }
 
 // State returns the current state.
@@ -61,13 +86,24 @@ func (e *embedded) State() GatewayState {
 	return e.state
 }
 
-// Start starts the gateway unless it already runs here.
-func (e *embedded) Start() GatewayState {
+// Start starts the gateway unless it already runs here. If it cannot start
+// (e.g. no network), it keeps trying in the background.
+func (e *embedded) Start() GatewayState { return e.start(0) }
+
+// start does the work of Start. A retry passes the gen it belongs to and does
+// nothing if there was another start or a stop since; 0 always starts.
+func (e *embedded) start(retryOf int) GatewayState {
+	e.startMu.Lock()
+	defer e.startMu.Unlock()
+
 	e.mu.Lock()
-	if e.d != nil {
+	if e.d != nil || (retryOf != 0 && e.gen != retryOf) {
 		st := e.state
 		e.mu.Unlock()
 		return st
+	}
+	if retryOf == 0 {
+		e.fails = 0
 	}
 	e.stopped = false
 	e.gen++
@@ -83,12 +119,24 @@ func (e *embedded) Start() GatewayState {
 		case <-time.After(stopWait):
 		}
 	}
-	d, err := daemon.Start(daemon.Options{Dirs: e.dirs, Version: e.version})
+	d, err := e.startDaemon(daemon.Options{Dirs: e.dirs, Version: e.version})
 
 	e.mu.Lock()
+	if e.gen != gen {
+		// Stopped while starting: do not leave it running.
+		st := e.state
+		e.mu.Unlock()
+		if err == nil {
+			c, cancel := context.WithTimeout(context.Background(), stopWait)
+			defer cancel()
+			_ = d.Stop(c)
+		}
+		return st
+	}
 	switch {
 	case err == nil:
 		e.d = d
+		e.fails = 0
 		e.state = GatewayState{State: GatewayRunning}
 		go e.watch(d, gen)
 	case errors.Is(err, daemon.ErrLocked):
@@ -99,6 +147,8 @@ func (e *embedded) Start() GatewayState {
 		e.state = GatewayState{State: GatewaySetup, Missing: "tokens", Error: err.Error()}
 	default:
 		e.state = GatewayState{State: GatewayError, Error: err.Error()}
+		go e.retry(gen, e.retryDelay(e.fails))
+		e.fails++
 	}
 	st := e.state
 	e.mu.Unlock()
@@ -163,13 +213,14 @@ func (e *embedded) watch(d *daemon.Daemon, gen int) {
 	e.mu.Unlock()
 	e.changed()
 
-	time.Sleep(restartDelay)
-	e.mu.Lock()
-	again := e.gen == gen && !e.stopped && e.d == nil
-	e.mu.Unlock()
-	if again {
-		e.Start()
-	}
+	e.retry(gen, e.retryDelay(0))
+}
+
+// retry starts the gateway again after a delay, unless something else started
+// or stopped it in the meantime.
+func (e *embedded) retry(gen int, delay time.Duration) {
+	time.Sleep(delay)
+	e.start(gen)
 }
 
 func (e *embedded) changed() {
